@@ -45,6 +45,30 @@ def human_sleep(a=DELAY_MIN_SEC, b=DELAY_MAX_SEC):
     time.sleep(random.uniform(a, b))
 
 
+def parse_int_safe(val):
+    if val is None:
+        return None
+    s = str(val).replace(",", "").strip()
+    if not s:
+        return None
+    try:
+        return int(s) if "." not in s else int(float(s))
+    except (ValueError, TypeError):
+        return None
+
+
+def parse_float_safe(val):
+    if val is None:
+        return None
+    s = str(val).replace(",", "").strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except (ValueError, TypeError):
+        return None
+
+
 def parse_proxy_pool():
     raw = os.getenv("PROXY_LIST", "").strip()
     if not raw:
@@ -57,9 +81,13 @@ def parse_proxy_pool():
         if "://" not in item:
             item = "http://" + item
         parsed = urlparse(item)
-        if not parsed.hostname or not parsed.port:
+        try:
+            port = parsed.port
+        except ValueError:
             continue
-        cfg = {"server": f"{parsed.scheme}://{parsed.hostname}:{parsed.port}"}
+        if not parsed.hostname or not port:
+            continue
+        cfg = {"server": f"{parsed.scheme}://{parsed.hostname}:{port}"}
         if parsed.username:
             cfg["username"] = parsed.username
         if parsed.password:
@@ -82,18 +110,24 @@ def extract_pid(url):
 def parse_price(text):
     if not text:
         return None
-    m = re.search(r"\u20b9\s*([\d,]+)|Rs\.?\s*([\d,]+)", text, re.IGNORECASE)
-    val = (m.group(1) or m.group(2)) if m else None
-    return int(val.replace(",", "")) if val else None
+    m = re.search(r"(?:\u20b9|Rs\.?)[\s,]*([0-9][0-9,]*)", str(text), re.IGNORECASE)
+    if not m:
+        return None
+    return parse_int_safe(m.group(1))
 
 
 def parse_sold_count(text):
     if not text:
         return None
-    m = re.search(r"([\d.]+)\s*([KMLkml]?)\+?", text.strip())
+    m = re.search(
+        r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*([KMLkml]?)\+?",
+        str(text).strip(),
+    )
     if not m:
         return None
-    num = float(m.group(1))
+    num = parse_float_safe(m.group(1))
+    if num is None:
+        return None
     mult = {"": 1, "K": 1_000, "L": 100_000, "M": 1_000_000}.get(m.group(2).upper(), 1)
     return int(round(num * mult))
 
@@ -101,10 +135,16 @@ def parse_sold_count(text):
 def parse_tenure_months(text):
     if not text:
         return None
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(year|yr|month|mo)s?", text, re.IGNORECASE)
+    m = re.search(
+        r"([0-9]+(?:\.[0-9]+)?)\s*(year|yr|month|mo)s?",
+        str(text),
+        re.IGNORECASE,
+    )
     if not m:
         return None
-    val = float(m.group(1))
+    val = parse_float_safe(m.group(1))
+    if val is None:
+        return None
     return int(round(val * 12)) if m.group(2).lower().startswith("y") else int(round(val))
 
 
@@ -130,13 +170,13 @@ def parse_seller_sheet_text(sheet_text, fallback_name=None):
 
     for idx, ln in enumerate(lines):
         m_ten = re.search(
-            r"(\d\.\d)?\s*\u2605?\s*[\u2022\u00b7|]?\s*(\d+(?:\.\d+)?\s*(?:year|yr|month|mo)s?\s+with\s+flipkart)",
+            r"([0-9]\.[0-9])?\s*\u2605?\s*[\u2022\u00b7|]?\s*([0-9]+(?:\.[0-9]+)?\s*(?:year|yr|month|mo)s?\s+with\s+flipkart)",
             ln,
             re.IGNORECASE,
         )
         if m_ten:
             if m_ten.group(1):
-                data["seller_rating"] = float(m_ten.group(1))
+                data["seller_rating"] = parse_float_safe(m_ten.group(1))
             data["tenure_raw"] = m_ten.group(2).strip()
             data["tenure_months"] = parse_tenure_months(data["tenure_raw"])
             if idx > 0 and not data["exact_seller_name"]:
@@ -146,30 +186,34 @@ def parse_seller_sheet_text(sheet_text, fallback_name=None):
             break
 
     if data["seller_rating"] is None:
-        m_sr = re.search(r"(\d\.\d)\s*\u2605", sheet_text)
+        m_sr = re.search(r"([0-9]\.[0-9])\s*\u2605", sheet_text)
         if m_sr:
-            data["seller_rating"] = float(m_sr.group(1))
+            data["seller_rating"] = parse_float_safe(m_sr.group(1))
 
-    m_sold = re.search(r"([\d.]+\s*[KMLkml]?\+?)\s*\n?\s*Product[s]?\s+Sold", sheet_text, re.I)
+    m_sold = re.search(
+        r"([0-9][0-9,]*(?:\.[0-9]+)?\s*[KMLkml]?\+?)\s*\n?\s*Product[s]?\s+Sold",
+        sheet_text,
+        re.I,
+    )
     if m_sold:
         data["sold_raw"] = m_sold.group(1).strip()
         data["sold_num"] = parse_sold_count(data["sold_raw"])
 
-    m_qs = re.search(r"(\d{1,3})\s*%\s*\n?\s*Quality\s+Score", sheet_text, re.I)
+    m_qs = re.search(r"([0-9]{1,3})\s*%\s*\n?\s*Quality\s+Score", sheet_text, re.I)
     if m_qs:
-        data["quality_score"] = int(m_qs.group(1))
+        data["quality_score"] = parse_int_safe(m_qs.group(1))
 
-    m_ss = re.search(r"(\d{1,3})\s*%\s*\n?\s*Speed\s+Score", sheet_text, re.I)
+    m_ss = re.search(r"([0-9]{1,3})\s*%\s*\n?\s*Speed\s+Score", sheet_text, re.I)
     if m_ss:
-        data["speed_score"] = int(m_ss.group(1))
+        data["speed_score"] = parse_int_safe(m_ss.group(1))
 
-    m_pq = re.search(r"Product\s+Quality\s*[:\n\s]*(\d\.\d)", sheet_text, re.I)
+    m_pq = re.search(r"Product\s+Quality\s*[:\n\s]*([0-9]\.[0-9])", sheet_text, re.I)
     if m_pq:
-        data["product_quality"] = float(m_pq.group(1))
+        data["product_quality"] = parse_float_safe(m_pq.group(1))
 
-    m_sq = re.search(r"Service\s+Quality\s*[:\n\s]*(\d\.\d)", sheet_text, re.I)
+    m_sq = re.search(r"Service\s+Quality\s*[:\n\s]*([0-9]\.[0-9])", sheet_text, re.I)
     if m_sq:
-        data["service_quality"] = float(m_sq.group(1))
+        data["service_quality"] = parse_float_safe(m_sq.group(1))
 
     m_about = re.search(
         r"About\s+Seller\s*(.*?)(?:Overall\s+Ratings|See\s+other\s+sellers|$)",
@@ -287,7 +331,9 @@ def discover_search_page(page, keyword, page_num):
             links.forEach((a) => {
                 const href = a.getAttribute('href') || '';
                 if (!href.includes('/p/')) return;
-                const fullUrl = href.startsWith('http') ? href : 'https://www.flipkart.com' + href;
+                const fullUrl = href.startsWith('http')
+                    ? href
+                    : 'https://www.flipkart.com' + (href.startsWith('/') ? href : '/' + href);
                 const key = fullUrl.split('&lid=')[0].split('?')[0];
                 if (seen.has(key)) return;
                 seen.add(key);
@@ -314,7 +360,7 @@ def discover_search_page(page, keyword, page_num):
     items = []
     for item in raw_items:
         card_txt = item.get("card_text") or ""
-        m_disc = re.search(r"(\d{1,2})\s*%\s*off", card_txt, re.IGNORECASE)
+        m_disc = re.search(r"([0-9]{1,2})\s*%\s*off", card_txt, re.IGNORECASE)
         items.append(
             {
                 "pid": extract_pid(item["url"]),
@@ -323,7 +369,7 @@ def discover_search_page(page, keyword, page_num):
                 "search_page": page_num,
                 "rank_on_page": item["rank_on_page"],
                 "card_price": parse_price(card_txt),
-                "card_discount_pct": int(m_disc.group(1)) if m_disc else None,
+                "card_discount_pct": parse_int_safe(m_disc.group(1)) if m_disc else None,
                 "is_sponsored": bool(re.search(r"\b(Ad|Sponsored)\b", card_txt)),
                 "f_assured": bool(item.get("has_assured")),
             }
@@ -372,32 +418,22 @@ def scrape_product_and_seller(page, card_info):
             title = clean_raw_text(page.title())
 
     offers = ld.get("offers") if isinstance(ld.get("offers"), dict) else {}
-    price = None
-    if offers.get("price") is not None:
-        try:
-            price = int(float(str(offers["price"]).replace(",", "")))
-        except Exception:
-            pass
+    price = parse_int_safe(offers.get("price"))
     if price is None:
-        price = card_info.get("card_price") or parse_price(body_text)
+        price = card_info.get("card_price")
+    if price is None:
+        price = parse_price(body_text)
 
-    m_disc = re.search(r"(\d{1,2})\s*%\s*off", body_text, re.IGNORECASE)
-    discount_pct = int(m_disc.group(1)) if m_disc else card_info.get("card_discount_pct")
+    m_disc = re.search(r"([0-9]{1,2})\s*%\s*off", body_text, re.IGNORECASE)
+    discount_pct = parse_int_safe(m_disc.group(1)) if m_disc else card_info.get("card_discount_pct")
 
     agg = ld.get("aggregateRating") if isinstance(ld.get("aggregateRating"), dict) else {}
-    product_rating = None
-    review_count = None
-    try:
-        if agg.get("ratingValue") is not None:
-            product_rating = float(agg["ratingValue"])
-        if agg.get("reviewCount") is not None:
-            review_count = int(str(agg["reviewCount"]).replace(",", ""))
-    except Exception:
-        pass
+    product_rating = parse_float_safe(agg.get("ratingValue"))
+    review_count = parse_int_safe(agg.get("reviewCount"))
     if review_count is None:
-        m_rev = re.search(r"([\d,]+)\s+Reviews?", body_text, re.IGNORECASE)
+        m_rev = re.search(r"([0-9][0-9,]*)\s+Reviews?", body_text, re.IGNORECASE)
         if m_rev:
-            review_count = int(m_rev.group(1).replace(",", ""))
+            review_count = parse_int_safe(m_rev.group(1))
 
     image_count = None
     try:
@@ -577,7 +613,17 @@ def run_scrape(shard_id, total_shards, out_path):
             for kw in shard_keywords:
                 seen_in_kw = set()
                 for pg in range(START_PAGE, END_PAGE + 1):
-                    items = discover_search_page(page, kw, pg)
+                    try:
+                        items = discover_search_page(page, kw, pg)
+                    except PWTimeout:
+                        shard_state["stats"]["errors"] += 1
+                        print(f"  [Discovery Timeout] '{kw}' p{pg}")
+                        continue
+                    except Exception as exc:
+                        shard_state["stats"]["errors"] += 1
+                        print(f"  [Discovery Error] '{kw}' p{pg}: {exc}")
+                        continue
+
                     if items is None:
                         shard_state["stats"]["blocks"] += 1
                         consecutive_blocks += 1
