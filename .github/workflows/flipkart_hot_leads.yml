@@ -1,0 +1,145 @@
+name: Flipkart Hot Leads Automation
+
+on:
+  schedule:
+    # 9:00 AM, 1:00 PM, 5:00 PM, 9:00 PM IST (UTC +5:30)
+    - cron: "30 3,7,11,15 * * *"
+  workflow_dispatch:
+    inputs:
+      max_products_per_shard:
+        description: "Max products per shard (4 shards total)"
+        required: false
+        default: "120"
+      start_page:
+        description: "Start search page"
+        required: false
+        default: "3"
+      end_page:
+        description: "End search page"
+        required: false
+        default: "10"
+      use_mobile:
+        description: "Use mobile viewport (true/false)"
+        required: false
+        default: "true"
+      hot_threshold:
+        description: "Minimum Lead Score for HOT LEAD"
+        required: false
+        default: "65"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: flipkart-hot-leads
+  cancel-in-progress: false
+
+jobs:
+  scrape:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        # Proxy pool add karne par [0, 1, 2, 3, 4, 5] tak badha sakte hain
+        shard: [0, 1, 2, 3]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Install Playwright Chromium
+        run: playwright install --with-deps chromium
+
+      - name: Run scraper shard ${{ matrix.shard }}
+        env:
+          PROXY_LIST: ${{ secrets.PROXY_LIST }}
+          MAX_PRODUCTS_PER_SHARD: ${{ github.event.inputs.max_products_per_shard || '120' }}
+          START_PAGE: ${{ github.event.inputs.start_page || '3' }}
+          END_PAGE: ${{ github.event.inputs.end_page || '10' }}
+          USE_MOBILE_VIEWPORT: ${{ github.event.inputs.use_mobile || 'true' }}
+          HOT_LEAD_THRESHOLD: ${{ github.event.inputs.hot_threshold || '65' }}
+          HEADLESS: "true"
+        run: |
+          mkdir -p shard_output state output
+          python main.py --mode scrape --shard-id ${{ matrix.shard }} --total-shards 4
+
+      - name: Upload shard result
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.shard }}
+          path: shard_output/shard_${{ matrix.shard }}.json
+          if-no-files-found: ignore
+          retention-days: 3
+
+  merge_and_export:
+    needs: scrape
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download all shard artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: shard_output
+          merge-multiple: true
+
+      - name: Merge shards and export HOT leads Excel + PDF
+        env:
+          HOT_LEAD_THRESHOLD: ${{ github.event.inputs.hot_threshold || '65' }}
+        run: |
+          mkdir -p state output shard_output
+          python main.py --mode merge
+
+      - name: Upload downloadable Excel & PDF artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: flipkart-hot-leads-run-${{ github.run_number }}
+          path: output/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Commit updated state and outputs back to repo
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state/ output/
+          if ! git diff --cached --quiet; then
+            git commit -m "Update Flipkart HOT leads ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git pull --rebase origin "${{ github.ref_name }}"
+            git push origin "HEAD:${{ github.ref_name }}"
+          else
+            echo "No new changes to commit."
+          fi
