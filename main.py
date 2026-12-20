@@ -12,23 +12,28 @@ from playwright.sync_api import sync_playwright
 
 from config import (
     CHECK_OTHER_SELLERS,
+    CUSTOM_KEYWORDS,
     DELAY_MAX_SEC,
     DELAY_MIN_SEC,
     END_PAGE,
     HEADLESS,
     HOT_LEAD_THRESHOLD,
     IST,
-    KEYWORDS,
+    MAIN_CATEGORY,
     MAX_CONSECUTIVE_BLOCKS,
     MAX_PRODUCTS_PER_SHARD,
     OUTPUT_DIR,
+    PDF_SCOPE,
     REFRESH_PRODUCT_DAYS,
     SELECTORS,
     SHARD_DIR,
     START_PAGE,
     STATE_DIR,
     STATE_FILE,
+    SUB_CATEGORY,
     USE_MOBILE_VIEWPORT,
+    infer_category_from_keyword,
+    resolve_keyword_plan,
 )
 from exporters import build_hot_leads_dataframe, export_hot_excel, export_hot_pdf
 from scoring import clean_raw_text, normalize_seller_key
@@ -302,9 +307,10 @@ def build_context(browser, proxy_cfg=None):
     return browser.new_context(**kwargs)
 
 
-def discover_search_page(page, keyword, page_num):
+def discover_search_page(page, kw_item, page_num):
+    keyword = kw_item["keyword"]
     url = f"https://www.flipkart.com/search?q={quote_plus(keyword)}&page={page_num}"
-    print(f"[Discovery] '{keyword}' | Page {page_num}")
+    print(f"[Discovery] [{kw_item['main_category']} > {kw_item['sub_category']}] '{keyword}' | Page {page_num}")
     page.goto(url, wait_until="domcontentloaded", timeout=35000)
     human_sleep(2.0, 3.8)
 
@@ -366,6 +372,8 @@ def discover_search_page(page, keyword, page_num):
                 "pid": extract_pid(item["url"]),
                 "url": item["url"],
                 "keyword": keyword,
+                "main_category": kw_item["main_category"],
+                "sub_category": kw_item["sub_category"],
                 "search_page": page_num,
                 "rank_on_page": item["rank_on_page"],
                 "card_price": parse_price(card_txt),
@@ -461,7 +469,6 @@ def scrape_product_and_seller(page, card_info):
     )
     f_assured = bool(card_info.get("f_assured") or re.search(r"\bf[\s-]?assured\b", body_text, re.I))
 
-    # Extract exact raw seller name (NO casing/internal-space alteration)
     exact_fallback_name = None
     for sel in [SELECTORS["desktop_seller_name_primary"], SELECTORS["desktop_seller_name_fallback"]]:
         try:
@@ -497,7 +504,6 @@ def scrape_product_and_seller(page, card_info):
 
     seller_sheet_text = ""
     if clicked_seller:
-        # Attempt to expand collapsed About Seller / Overall Ratings accordions
         for header_pat in [r"^\s*About Seller\s*$", r"^\s*Overall Ratings\s*$"]:
             try:
                 hdr = page.get_by_text(re.compile(header_pat, re.I)).first
@@ -549,6 +555,8 @@ def scrape_product_and_seller(page, card_info):
     exact_name = seller_data.get("exact_seller_name") or ""
     product_row = {
         "PID": card_info["pid"],
+        "Main Category": card_info["main_category"],
+        "Sub-Category": card_info["sub_category"],
         "Keyword": card_info["keyword"],
         "Search Page": card_info["search_page"],
         "Rank on Page": card_info["rank_on_page"],
@@ -577,7 +585,8 @@ def scrape_product_and_seller(page, card_info):
 def run_scrape(shard_id, total_shards, out_path):
     base_state = load_json_state(STATE_FILE)
     cutoff = now_ist() - timedelta(days=REFRESH_PRODUCT_DAYS)
-    shard_keywords = [kw for idx, kw in enumerate(KEYWORDS) if idx % total_shards == shard_id]
+    plan = resolve_keyword_plan(MAIN_CATEGORY, SUB_CATEGORY, CUSTOM_KEYWORDS)
+    shard_items = [item for idx, item in enumerate(plan) if idx % total_shards == shard_id]
     proxies = parse_proxy_pool()
     proxy_idx = shard_id % len(proxies) if proxies else None
 
@@ -587,7 +596,9 @@ def run_scrape(shard_id, total_shards, out_path):
         "sellers": {},
         "stats": {
             "shard_id": shard_id,
-            "keywords_assigned": len(shard_keywords),
+            "main_category": MAIN_CATEGORY,
+            "sub_category": SUB_CATEGORY,
+            "keywords_assigned": len(shard_items),
             "discovered": 0,
             "scraped": 0,
             "blocks": 0,
@@ -597,9 +608,14 @@ def run_scrape(shard_id, total_shards, out_path):
     }
 
     print(
-        f"[Shard {shard_id}/{total_shards}] Keywords: {len(shard_keywords)} | "
-        f"Pages: {START_PAGE}-{END_PAGE} | Max: {MAX_PRODUCTS_PER_SHARD} | Proxies: {len(proxies)}"
+        f"[Shard {shard_id}/{total_shards}] Category: {MAIN_CATEGORY} > {SUB_CATEGORY} | "
+        f"Keywords: {len(shard_items)} | Pages: {START_PAGE}-{END_PAGE} | Max: {MAX_PRODUCTS_PER_SHARD} | Proxies: {len(proxies)}"
     )
+
+    if not shard_items:
+        print(f"[Shard {shard_id}] No keywords assigned for selected category — skipping browser launch.")
+        save_json_state(out_path, shard_state)
+        return shard_state
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=HEADLESS)
@@ -610,24 +626,24 @@ def run_scrape(shard_id, total_shards, out_path):
             queue = []
             consecutive_blocks = 0
 
-            for kw in shard_keywords:
+            for kw_item in shard_items:
                 seen_in_kw = set()
                 for pg in range(START_PAGE, END_PAGE + 1):
                     try:
-                        items = discover_search_page(page, kw, pg)
+                        items = discover_search_page(page, kw_item, pg)
                     except PWTimeout:
                         shard_state["stats"]["errors"] += 1
-                        print(f"  [Discovery Timeout] '{kw}' p{pg}")
+                        print(f"  [Discovery Timeout] '{kw_item['keyword']}' p{pg}")
                         continue
                     except Exception as exc:
                         shard_state["stats"]["errors"] += 1
-                        print(f"  [Discovery Error] '{kw}' p{pg}: {exc}")
+                        print(f"  [Discovery Error] '{kw_item['keyword']}' p{pg}: {exc}")
                         continue
 
                     if items is None:
                         shard_state["stats"]["blocks"] += 1
                         consecutive_blocks += 1
-                        print(f"[Block] Discovery block #{consecutive_blocks} on '{kw}' p{pg}")
+                        print(f"[Block] Discovery block #{consecutive_blocks} on '{kw_item['keyword']}' p{pg}")
                         if len(proxies) > 1 and consecutive_blocks < MAX_CONSECUTIVE_BLOCKS:
                             proxy_idx = (proxy_idx + 1) % len(proxies)
                             context.close()
@@ -662,9 +678,7 @@ def run_scrape(shard_id, total_shards, out_path):
                         if not any(q["pid"] == it["pid"] for q in queue):
                             queue.append(it)
 
-                    if new_on_page == 0:
-                        break
-                    if len(queue) >= MAX_PRODUCTS_PER_SHARD * 2:
+                    if new_on_page == 0 or len(queue) >= MAX_PRODUCTS_PER_SHARD * 2:
                         break
                     human_sleep(1.5, 3.0)
 
@@ -740,9 +754,21 @@ def run_scrape(shard_id, total_shards, out_path):
     return shard_state
 
 
+def _backfill_product_categories(prod):
+    if not prod.get("Main Category") or not prod.get("Sub-Category"):
+        inf_mc, inf_sc = infer_category_from_keyword(prod.get("Keyword") or "")
+        prod["Main Category"] = prod.get("Main Category") or inf_mc
+        prod["Sub-Category"] = prod.get("Sub-Category") or inf_sc
+    return prod
+
+
 def merge_states(base_state, extra_states):
     merged_seen = dict(base_state.get("seen_products", {}))
-    prod_map = {p["PID"]: p for p in base_state.get("products", []) if p.get("PID")}
+    prod_map = {}
+    for p in base_state.get("products", []):
+        if p.get("PID"):
+            prod_map[p["PID"]] = _backfill_product_categories(dict(p))
+
     sellers_map = dict(base_state.get("sellers", {}))
     shard_stats = []
 
@@ -758,9 +784,10 @@ def merge_states(base_state, extra_states):
             pid = p.get("PID")
             if not pid:
                 continue
+            p_copy = _backfill_product_categories(dict(p))
             prev_p = prod_map.get(pid)
-            if not prev_p or str(p.get("Scraped At") or "") >= str(prev_p.get("Scraped At") or ""):
-                prod_map[pid] = p
+            if not prev_p or str(p_copy.get("Scraped At") or "") >= str(prev_p.get("Scraped At") or ""):
+                prod_map[pid] = p_copy
 
         for norm_key, s in st.get("sellers", {}).items():
             if not norm_key:
@@ -769,7 +796,6 @@ def merge_states(base_state, extra_states):
             first_seen_vals = [v for v in (ex.get("first_seen"), s.get("first_seen")) if v]
             last_upd_vals = [v for v in (ex.get("last_updated"), s.get("last_updated")) if v]
             sellers_map[norm_key] = {
-                # Preserve exact raw seller name first captured (never overwrite with normalized string)
                 "exact_seller_name": ex.get("exact_seller_name") or s.get("exact_seller_name") or "",
                 "seller_rating": s.get("seller_rating") if s.get("seller_rating") is not None else ex.get("seller_rating"),
                 "tenure_raw": s.get("tenure_raw") or ex.get("tenure_raw"),
@@ -793,44 +819,74 @@ def merge_states(base_state, extra_states):
     }
 
 
+def _cleanup_old_daily_files():
+    for pattern in ("flipkart_hot_leads_20[0-9][0-9]-*.pdf", "flipkart_hot_leads_20[0-9][0-9]-*.xlsx"):
+        for old_fp in OUTPUT_DIR.glob(pattern):
+            try:
+                old_fp.unlink()
+            except Exception:
+                pass
+
+
 def export_and_summarize(state):
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     save_json_state(STATE_FILE, state)
+    _cleanup_old_daily_files()
 
     today_ist = now_ist().strftime("%Y-%m-%d")
+    if PDF_SCOPE.upper() == "ONLY_SELECTED_CATEGORY":
+        scope_label = f"{MAIN_CATEGORY} > {SUB_CATEGORY}"
+    else:
+        scope_label = "ALL SAVED HOT LEADS"
 
-    df_daily, _ = build_hot_leads_dataframe(
-        state["sellers"], state["products"], only_date=today_ist, hot_threshold=HOT_LEAD_THRESHOLD
-    )
     df_master, tier_counts = build_hot_leads_dataframe(
-        state["sellers"], state["products"], only_date=None, hot_threshold=HOT_LEAD_THRESHOLD
+        state["sellers"],
+        state["products"],
+        hot_threshold=HOT_LEAD_THRESHOLD,
+        main_category=MAIN_CATEGORY,
+        sub_category=SUB_CATEGORY,
+        pdf_scope=PDF_SCOPE,
     )
 
-    daily_xlsx = OUTPUT_DIR / f"flipkart_hot_leads_{today_ist}.xlsx"
-    daily_pdf = OUTPUT_DIR / f"flipkart_hot_leads_{today_ist}.pdf"
     master_xlsx = OUTPUT_DIR / "flipkart_hot_leads_master.xlsx"
     master_pdf = OUTPUT_DIR / "flipkart_hot_leads_master.pdf"
 
-    export_hot_excel(df_daily, daily_xlsx)
-    export_hot_pdf(df_daily, daily_pdf, f"Flipkart HOT Leads - Daily ({today_ist})", HOT_LEAD_THRESHOLD)
     export_hot_excel(df_master, master_xlsx)
-    export_hot_pdf(df_master, master_pdf, "Flipkart HOT Leads - Master Cumulative", HOT_LEAD_THRESHOLD)
+    export_hot_pdf(
+        df_master,
+        master_pdf,
+        "Flipkart HOT Leads - Master Data Sheet",
+        hot_threshold=HOT_LEAD_THRESHOLD,
+        scope_label=scope_label,
+    )
 
     shards = state.get("stats", {}).get("shards", [])
     total_scraped = sum(s.get("scraped", 0) for s in shards)
     total_blocks = sum(s.get("blocks", 0) for s in shards)
 
+    cat_counts = {}
+    if not df_master.empty:
+        for val in df_master["Main Category"].fillna("Uncategorized").astype(str):
+            for c in val.split(","):
+                c = c.strip()
+                if c:
+                    cat_counts[c] = cat_counts.get(c, 0) + 1
+
     summary_lines = [
         "### Flipkart HOT Leads Run Summary",
         f"- **Date (IST):** {today_ist}",
+        f"- **Category Selected:** {MAIN_CATEGORY} > {SUB_CATEGORY}",
+        f"- **Custom Keywords:** {CUSTOM_KEYWORDS or 'None'}",
+        f"- **Single PDF Scope:** {scope_label}",
         f"- **Shards merged:** {len(shards)}",
         f"- **Products scraped (this run):** {total_scraped}",
         f"- **Blocks / CAPTCHAs hit (this run):** {total_blocks}",
         f"- **Unique sellers in state:** {len(state['sellers'])}",
-        f"- **Tier breakdown (cumulative):** {tier_counts}",
-        f"- **HOT LEADS Today (Excel & PDF):** {len(df_daily)}",
-        f"- **HOT LEADS Master (Excel & PDF):** {len(df_master)}",
+        f"- **Tier breakdown (all cumulative sellers):** {tier_counts}",
+        f"- **HOT LEADS in single PDF & Excel:** {len(df_master)}",
+        f"- **Category breakdown (in PDF):** {cat_counts}",
+        f"- **Output files:** `output/flipkart_hot_leads_master.pdf` & `output/flipkart_hot_leads_master.xlsx`",
         f"- **Threshold:** Lead Score >= {HOT_LEAD_THRESHOLD}",
     ]
     if total_blocks > 0:
