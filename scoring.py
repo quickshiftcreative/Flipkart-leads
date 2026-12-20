@@ -57,7 +57,7 @@ def extract_contacts_and_bio_flags(about_text, exact_name):
         and len(about_text) >= 50
         and bool(
             re.search(
-                r"\b(brand|designs?|develops?|manufactur|head\s*office|power\s*bank|earphones?|speaker|accessories|electronics|store|support\s*team)\b",
+                r"\b(brand|designs?|develops?|manufactur|head\s*office|power\s*bank|earphones?|speaker|accessories|electronics|apparel|clothing|fashion|garments?|textile|footwear|kitchen|home|decor|beauty|skincare|fitness|sports|luggage|bags?|toys?|automotive|jewellery|watches?|store|support\s*team)\b",
                 about_text,
                 re.IGNORECASE,
             )
@@ -141,7 +141,6 @@ def score_seller(seller, seller_products, hot_threshold=None):
     sq_pq_gap = None
     if sq is not None and pq is not None:
         sq_pq_gap = round(sq - pq, 2)
-        # Signal 1: Service vs Product Quality gap
         if sq >= 4.0 and pq <= 3.7 and sq_pq_gap >= 0.8:
             score += 25
             signals.append(f"SQ {sq} vs PQ {pq} gap ({sq_pq_gap})")
@@ -151,7 +150,6 @@ def score_seller(seller, seller_products, hot_threshold=None):
             signals.append(f"SQ {sq} vs PQ {pq} mild gap ({sq_pq_gap})")
             pitches.append("Product positioning & A+ image revamp")
 
-    # Signal 2: Quality Score weakness
     if qs is not None:
         if qs < 60:
             score += 22
@@ -164,7 +162,6 @@ def score_seller(seller, seller_products, hot_threshold=None):
             score += 6
             signals.append(f"Moderate QS {qs}%")
 
-    # Signal 3: Operational dispatch readiness
     if ss is not None:
         if ss >= 85:
             score += 10
@@ -173,7 +170,6 @@ def score_seller(seller, seller_products, hot_threshold=None):
             score += 5
             signals.append(f"Decent Speed {ss}%")
 
-    # Signal 4: Velocity vs tenure
     est_annual_velocity = None
     if sold_num is not None and tenure_mo and tenure_mo > 0:
         est_annual_velocity = int(round(sold_num / (tenure_mo / 12.0)))
@@ -189,7 +185,6 @@ def score_seller(seller, seller_products, hot_threshold=None):
             score += 8
             signals.append(f"Room to scale (~{est_annual_velocity}/yr)")
 
-    # Signal 5: Ranking & listing weaknesses
     sponsored_p3_plus = False
     if seller_products:
         pages = [p.get("Search Page") or 0 for p in seller_products]
@@ -235,7 +230,6 @@ def score_seller(seller, seller_products, hot_threshold=None):
             score += 4
             signals.append("Low stock / OOS flag")
 
-    # Signal 6: About Seller & Contact Clue
     bio_info = extract_contacts_and_bio_flags(about_text, exact_name)
     if bio_info["contact_clue"]:
         score += 10
