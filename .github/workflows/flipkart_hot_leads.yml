@@ -6,24 +6,68 @@ on:
     - cron: "30 3,7,11,15 * * *"
   workflow_dispatch:
     inputs:
+      main_category:
+        description: "Main category to scrape / filter"
+        type: choice
+        required: true
+        default: "ALL"
+        options:
+          - "ALL"
+          - "Electronics"
+          - "Clothing & Apparel"
+          - "Footwear"
+          - "Home & Kitchen"
+          - "Beauty & Personal Care"
+          - "Sports & Fitness"
+          - "Bags & Luggage"
+          - "Toys & Baby Care"
+          - "Automotive Accessories"
+          - "Stationery & Office"
+          - "Jewellery & Watches"
+      sub_category:
+        description: "Sub-category: ALL or e.g. Power Banks, Mobile Accessories, Audio & Earbuds, Men Clothing (comma-separated allowed)"
+        type: string
+        required: false
+        default: "ALL"
+      custom_keywords:
+        description: "Optional custom search keywords (comma-separated; leave blank to use category list)"
+        type: string
+        required: false
+        default: ""
+      pdf_scope:
+        description: "Single PDF export scope"
+        type: choice
+        required: false
+        default: "ALL_SAVED_HOT_LEADS"
+        options:
+          - "ALL_SAVED_HOT_LEADS"
+          - "ONLY_SELECTED_CATEGORY"
       max_products_per_shard:
         description: "Max products per shard (4 shards total)"
+        type: string
         required: false
         default: "120"
       start_page:
         description: "Start search page"
+        type: string
         required: false
         default: "3"
       end_page:
         description: "End search page"
+        type: string
         required: false
-        default: "10"
+        default: "8"
       use_mobile:
-        description: "Use mobile viewport (true/false)"
+        description: "Use mobile viewport"
+        type: choice
         required: false
         default: "true"
+        options:
+          - "true"
+          - "false"
       hot_threshold:
         description: "Minimum Lead Score for HOT LEAD"
+        type: string
         required: false
         default: "65"
 
@@ -41,7 +85,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Proxy pool add karne par [0, 1, 2, 3, 4, 5] tak badha sakte hain
         shard: [0, 1, 2, 3]
 
     steps:
@@ -65,9 +108,13 @@ jobs:
       - name: Run scraper shard ${{ matrix.shard }}
         env:
           PROXY_LIST: ${{ secrets.PROXY_LIST }}
+          MAIN_CATEGORY: ${{ github.event.inputs.main_category || 'ALL' }}
+          SUB_CATEGORY: ${{ github.event.inputs.sub_category || 'ALL' }}
+          CUSTOM_KEYWORDS: ${{ github.event.inputs.custom_keywords || '' }}
+          PDF_SCOPE: ${{ github.event.inputs.pdf_scope || 'ALL_SAVED_HOT_LEADS' }}
           MAX_PRODUCTS_PER_SHARD: ${{ github.event.inputs.max_products_per_shard || '120' }}
           START_PAGE: ${{ github.event.inputs.start_page || '3' }}
-          END_PAGE: ${{ github.event.inputs.end_page || '10' }}
+          END_PAGE: ${{ github.event.inputs.end_page || '8' }}
           USE_MOBILE_VIEWPORT: ${{ github.event.inputs.use_mobile || 'true' }}
           HOT_LEAD_THRESHOLD: ${{ github.event.inputs.hot_threshold || '65' }}
           HEADLESS: "true"
@@ -116,14 +163,18 @@ jobs:
           path: shard_output
           merge-multiple: true
 
-      - name: Merge shards and export HOT leads Excel + PDF
+      - name: Merge shards and export single HOT leads PDF + Excel
         env:
+          MAIN_CATEGORY: ${{ github.event.inputs.main_category || 'ALL' }}
+          SUB_CATEGORY: ${{ github.event.inputs.sub_category || 'ALL' }}
+          CUSTOM_KEYWORDS: ${{ github.event.inputs.custom_keywords || '' }}
+          PDF_SCOPE: ${{ github.event.inputs.pdf_scope || 'ALL_SAVED_HOT_LEADS' }}
           HOT_LEAD_THRESHOLD: ${{ github.event.inputs.hot_threshold || '65' }}
         run: |
           mkdir -p state output shard_output
           python main.py --mode merge
 
-      - name: Upload downloadable Excel & PDF artifact
+      - name: Upload downloadable single PDF & Excel artifact
         uses: actions/upload-artifact@v4
         with:
           name: flipkart-hot-leads-run-${{ github.run_number }}
@@ -135,9 +186,9 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add state/ output/
+          git add -A state/ output/
           if ! git diff --cached --quiet; then
-            git commit -m "Update Flipkart HOT leads ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git commit -m "Update Flipkart HOT leads PDF & Excel ($(date -u +'%Y-%m-%d %H:%M UTC'))"
             git pull --rebase origin "${{ github.ref_name }}"
             git push origin "HEAD:${{ github.ref_name }}"
           else
